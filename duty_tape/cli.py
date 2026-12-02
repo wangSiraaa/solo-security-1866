@@ -13,6 +13,13 @@ from .protocol import ProtocolError, build_artifact, dependency_pin, seal_artifa
 from .query import QueryEndpoint, QueryError
 from .receiver import RecoveryError, RecoveryTerminal
 from .sealer import ReceiptError, TestSealer, new_revocation
+from .handover import (
+    AuthorizationError,
+    HandoverQuery,
+    LeaderRoster,
+    OpenSlot,
+    VenuePlan,
+)
 
 
 def _print_json(obj: Any) -> None:
@@ -232,6 +239,71 @@ def cmd_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_authorize_leader(args: argparse.Namespace) -> int:
+    roster = LeaderRoster(args.root)
+    if args.remove:
+        leaders = roster.revoke(args.name)
+    else:
+        leaders = roster.authorize(args.name)
+    _print_json({"leaders": leaders})
+    return 0
+
+
+def _parse_slots(specs: List[str]) -> tuple[OpenSlot, ...]:
+    slots: List[OpenSlot] = []
+    for spec in specs:
+        # SLOT,START,END,CANDIDATES,CATEGORIES
+        parts = spec.split(",")
+        if len(parts) < 3:
+            raise SystemExit(f"bad slot spec {spec!r}; expected SLOT,START,END[,CANDIDATES[,CATEGORIES]]")
+        candidates = tuple(c.strip() for c in parts[3].split("|")) if len(parts) > 3 and parts[3].strip() else ()
+        categories = (
+            frozenset(c.strip() for c in parts[4].split("|"))
+            if len(parts) > 4 and parts[4].strip()
+            else frozenset()
+        )
+        slots.append(
+            OpenSlot(
+                slot=parts[0].strip(),
+                starts_at=parts[1].strip(),
+                ends_at=parts[2].strip(),
+                candidates=candidates,
+                allowed_categories=categories,
+            )
+        )
+    return tuple(slots)
+
+
+def cmd_handover_receivers(args: argparse.Namespace) -> int:
+    endpoint = QueryEndpoint(
+        args.root,
+        terminal=RecoveryTerminal(args.root, sealer=_sealer(args)),
+    )
+    hq = HandoverQuery(args.root, endpoint=endpoint)
+    plan = VenuePlan(venue=args.venue, slots=_parse_slots(args.slot))
+    requested = {}
+    for item in args.requested_category or []:
+        slot, _, cat = item.partition("=")
+        requested[slot] = cat
+    claimed = {}
+    for item in args.claimed_role or []:
+        # SLOT=RECEIVER_REF:SUPERVISOR_REF
+        slot, _, refs = item.partition("=")
+        receiver, _, supervisor = refs.partition(":")
+        claimed.setdefault(slot, []).append((receiver, "receiver"))
+        claimed.setdefault(slot, []).append((supervisor, "supervisor"))
+    _print_json(
+        hq.receivers(
+            args.leader,
+            args.date,
+            plan,
+            requested_categories=requested,
+            claimed_roles=claimed,
+        )
+    )
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     endpoint = QueryEndpoint(
         args.root,
@@ -385,6 +457,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=8765)
     sp.set_defaults(func=cmd_serve)
 
+    # --- joint-custody handover drill (gated to approved shift leaders) ---
+    sp = sub.add_parser("authorize-leader", help="allow/deny a shift leader for handover queries")
+    sp.add_argument("name")
+    sp.add_argument("--remove", action="store_true")
+    sp.set_defaults(func=cmd_authorize_leader)
+
+    sp = sub.add_parser("handover-receivers", help="who may receive at each open slot (leaders only)")
+    sp.add_argument("--leader", required=True, help="approved shift leader making the request")
+    sp.add_argument("--date", required=True)
+    sp.add_argument("--venue", default="本馆")
+    sp.add_argument("--slot", action="append", required=True,
+                    help="SLOT,START,END[,CANDIDATES[,CATEGORIES]] (candidates/categories '|'-joined)")
+    sp.add_argument("--requested-category", action="append",
+                    help="SLOT=CATEGORY to check acceptance")
+    sp.add_argument("--claimed-role", action="append",
+                    help="SLOT=RECEIVER:SUPERVISOR role text carried by the tape")
+    sp.set_defaults(func=cmd_handover_receivers)
+
     return p
 
 
@@ -393,7 +483,7 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (RecoveryError, QueryError, ReceiptError, ProtocolError, OSError) as e:
+    except (RecoveryError, QueryError, ReceiptError, ProtocolError, AuthorizationError, OSError) as e:
         _print_json({"error": str(e)})
         return 1
 

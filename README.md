@@ -129,3 +129,55 @@ OLD_DIGEST=$(./duty-tape --root /tmp/duty-old status |
 ```
 
 撤销令是后续效力控制和追加审计事件，不是历史橡皮擦：已复制到其他值班台的文件不会被本程序删除，`table_copied/external_copy_noticed` 事件也仍在哈希链账本中。
+
+## 联馆联合保管交接演练
+
+`duty_tape/handover.py` 在**真实接带机**恢复出的班册和它指向的实柜表之上，演练两馆协作的联合保管交接。真实职位一律由「已成功恢复的 `duty` 班册 + 它精确钉住的 `lockers` 实柜表」认定，脚本中的职位文本不参与认定。
+
+### 基本约束
+
+- 每次开放一类文件需要一名**接收员**与一名**监督员**，同一人不可兼两位；两个职责也不能落在**同一实柜**（按 `locker_number` 判断真实柜别）。
+- 若挂载带里写了角色文字，但恢复出的实柜把两位落到同一柜 / 同一人，则两位等同——该组合不能开这一类文件，并会作为 `equivalent_role_examples` 报出。
+- 相邻两拍的接收组合必须有一名共同在岗者；若全员都换，实物责任中断，必须在**前一拍**留柜。共同者亲自带件并在交界签接。
+- 只有**末拍**才可领出；普通案两路都须从头开放到末拍真实签领。
+- 请求的案别若当晚不收，则该拍不领出（`category_not_allowed`）。
+
+### 两种可选办法
+
+| 办法 | 规则 |
+|---|---|
+| `presigned` 整段接班链 | 各人自**开始时**确认占用（`confirmed_at` 须早于拍开始），每处交界写实交时刻并由共同者签接。临时有人离席（`departed_at` 早于拍结束）会使之前的预留无法继续。 |
+| `onsite` 凭当前在场证据 | 每处交界按 `present` 现场证据安排接手组合；已接过的一人继续在场即可临时改配，能救突然变动的案。值守端不联机（`duty_online=False`）而又没拿到该拍签认时**拒发**。 |
+
+任选一条即可。`both_routes(...)` 会把同一普通案在两条路线上都跑到末拍真实签领。
+
+事后补的在场/名册若 `recorded_at` 晚于该拍结束，不能回填早先空档（`retroactive_backfill`）；此时不能拿它救账，必须把物件留在前一拍柜里。
+
+### 并行与座位
+
+- 一席可经手多次移交；但时间窗重叠的两案不能指定同一个随件人（`parallel_case_conflicts`）。
+- `resolve_seat_contention` 把争议座位拆成**已投递处**（先落地者，权威、不被迟到者或候补顶替）与**未落地占用**（保留给最早的正式申领人，永不转成已投递）；迟来的候补只在没有正式申领人占着未落地位时才接手。
+
+### 演练判定示例
+
+- 教学台：前拍答应莫与祁，后一拍是祁与颜，两柜分开、案别允许 → 可以跟交（`both_open_to_signed_pickup == True`）。
+- 恢复班卷只给末拍留下储与向两人、前后没有共同负责者 → 停在末拍前一拍留柜，不允许末拍领件。
+- 恢复班表而请求册换成当晚不收的案别 → 不领。
+
+### 查询权限
+
+演练查询只向**获准的班长**开放（`LeaderRoster` / `authorize-leader`）；普通查班（`query person` / `query duty`）照用现行入口 `QueryEndpoint`，不受此限。
+
+```bash
+# 授权一名班长
+./duty-tape --root /tmp/duty-state authorize-leader "Monitor Zhao"
+
+# 列出每个时段可由哪两人承诺本馆接收（及两位等同的反例）
+./duty-tape --root /tmp/duty-state handover-receivers \
+  --leader "Monitor Zhao" --date 2026-12-01 \
+  --slot 'open-1,2026-12-01T08:00:00,2026-12-01T09:00:00,Mo|Qi,案A' \
+  --slot 'open-2,2026-12-01T09:00:00,2026-12-01T10:00:00,Qi|Yan,案A' \
+  --claimed-role 'open-1=Mo:Qi'
+```
+
+Python API 见 `build_beats`、`receivers_by_slot`、`equivalent_role_examples`、`evaluate_presigned`、`evaluate_onsite`、`both_routes`、`parallel_case_conflicts`、`resolve_seat_contention`。
